@@ -1,0 +1,548 @@
+""" 
+General Store Management System (updated) 
+-	Adds: PDF Bill export (ReportLab) and Profit Reports (daily/week/month/custom) 
+-	The code will ALTER the sales table to add purchase_price if missing. 
+-	Install reportlab to enable PDF features: 
+    pip install reportlab 
+""" 
+ 
+import tkinter as tk from tkinter import ttk, messagebox, filedialog import sqlite3 from datetime import datetime, timedelta import csv import os 
+ 
+DB_FILE = 'general_store.db' 
+ 
+# ---------------- Database Layer ---------------- class DB: 
+    def __init__(self, fn=DB_FILE): 
+        self.fn = fn 
+        self.conn = sqlite3.connect(self.fn)         self.conn.row_factory = sqlite3.Row         self._create_tables()         self._ensure_sales_has_purchase_price() 
+ 
+    def _create_tables(self):         c = self.conn.cursor() 
+        # products table 
+        c.execute('''CREATE TABLE IF NOT EXISTS products (             id INTEGER PRIMARY KEY AUTOINCREMENT,             product_code TEXT UNIQUE,             name TEXT NOT NULL,             purchase_price REAL DEFAULT 0,             sale_price REAL DEFAULT 0,             quantity INTEGER DEFAULT 0,             company TEXT,             category TEXT,             unit TEXT 
+        )''') 
+ 
+        # purchases table 
+        c.execute('''CREATE TABLE IF NOT EXISTS purchases (             id INTEGER PRIMARY KEY AUTOINCREMENT,             product_id INTEGER,             product_code TEXT,             name TEXT,             purchase_price REAL,             sale_price REAL, 
+            quantity INTEGER,             company TEXT,             supplier TEXT,             purchase_date TEXT,             note TEXT 
+        )''') 
+ 
+        # sales table (note: purchase_price may be added later if DB is old) 
+        c.execute('''CREATE TABLE IF NOT EXISTS sales (             id INTEGER PRIMARY KEY AUTOINCREMENT,             product_id INTEGER,             product_code TEXT,             name TEXT,             sale_price REAL,             quantity INTEGER,             customer TEXT,             sale_date TEXT,             note TEXT 
+        )''') 
+        self.conn.commit() 
+ 
+    def _ensure_sales_has_purchase_price(self):         # Add purchase_price column to sales table if missing         c = self.conn.cursor() 
+        c.execute("PRAGMA table_info(sales)")         cols = [r['name'] for r in c.fetchall()]         if 'purchase_price' not in cols: 
+            try: 
+                c.execute("ALTER TABLE sales ADD COLUMN purchase_price REAL DEFAULT 0") 
+                self.conn.commit()             except Exception: 
+                # Some older SQLite versions don't support ALTER ADD in rare cases — ignore 
+                pass 
+ 
+    # Products helpers     def find_product_by_code(self, code): 
+        c = self.conn.cursor() 
+        c.execute('SELECT * FROM products WHERE product_code = ?', (code,))         return c.fetchone() 
+ 
+    def find_product_by_name(self, name): 
+        c = self.conn.cursor() 
+        c.execute('SELECT * FROM products WHERE name = ?', (name,))         return c.fetchone() 
+ 
+    def add_product(self, code, name, pp, sp, qty, company, category, unit): 
+        c = self.conn.cursor() 
+        c.execute('INSERT INTO products (product_code, name, purchase_price, sale_price, quantity, company, category, unit) VALUES 
+(?,?,?,?,?,?,?,?)', 
+                  (code, name, pp, sp, qty, company, category, unit))         self.conn.commit()         return c.lastrowid 
+ 
+    def update_product_qty_and_prices(self, pid, pp=None, sp=None, add_qty=0, company=None, category=None, unit=None): 
+        c = self.conn.cursor()         p = c.execute('SELECT * FROM products WHERE id = ?', (pid,)).fetchone() if not p: 
+            raise ValueError('Product not found')         new_qty = p['quantity'] + add_qty         new_pp = pp if pp is not None else p['purchase_price']         new_sp = sp if sp is not None else p['sale_price'] 
+        c.execute('UPDATE products SET purchase_price=?, sale_price=?, quantity=?, company=?, category=?, unit=? WHERE id=?',                   (new_pp, new_sp, new_qty, company or p['company'], category or p['category'], unit or p['unit'], pid))         self.conn.commit() 
+ 
+    def upsert_product_from_purchase(self, code, name, pp, sp, qty, company, category, unit): 
+        # if exists by code or name -> update qty and prices         prod = None         if code: 
+            prod = self.find_product_by_code(code) 
+        if not prod: 
+            prod = self.find_product_by_name(name) 
+        if prod: 
+            self.update_product_qty_and_prices(prod['id'], pp=pp, sp=sp, add_qty=qty, company=company, category=category, unit=unit) 
+            return prod['id']         else: 
+            return self.add_product(code, name, pp, sp, qty, company, category, unit) 
+ 
+    def list_products(self, search=None): 
+        c = self.conn.cursor()         if search: 
+            q = f"%{search}%" 
+            c.execute('SELECT * FROM products WHERE name LIKE ? OR product_code LIKE ? OR company LIKE ? ORDER BY name', (q,q,q)) 
+        else: 
+            c.execute('SELECT * FROM products ORDER BY name') 
+        return c.fetchall() 
+ 
+    def update_product(self, pid, code, name, pp, sp, qty, company, category, unit): 
+        c = self.conn.cursor() 
+        c.execute('UPDATE products SET product_code=?, name=?, purchase_price=?, sale_price=?, quantity=?, company=?, category=?, unit=? WHERE id=?', 
+                  (code, name, pp, sp, qty, company, category, unit, pid))         self.conn.commit() 
+ 
+    # Purchases     def insert_purchase(self, pid, code, name, pp, sp, qty, company, supplier, note): 
+        c = self.conn.cursor()         date = datetime.now().strftime('%Y-%m-%d %H:%M:%S') 
+        c.execute('INSERT INTO purchases (product_id, product_code, name, purchase_price, sale_price, quantity, company, supplier, purchase_date, note) VALUES (?,?,?,?,?,?,?,?,?,?)', 
+                  (pid, code, name, pp, sp, qty, company, supplier, date, note))         self.conn.commit()         return c.lastrowid 
+ 
+    def recent_purchases(self, limit=50): 
+        c = self.conn.cursor() 
+        c.execute('SELECT * FROM purchases ORDER BY purchase_date DESC LIMIT ?', (limit,)) 
+        return c.fetchall() 
+ 
+    # Sales: now storing purchase_price too (to compute profit)     def insert_sale(self, pid, code, name, sp, qty, customer, note): 
+        c = self.conn.cursor() 
+        # check stock 
+prod = c.execute('SELECT * FROM products WHERE id = ?', (pid,)).fetchone() 
+        if not prod: 
+            raise ValueError('Product not found')         if prod['quantity'] < qty: 
+            raise ValueError('Not enough stock')         new_qty = prod['quantity'] - qty 
+        c.execute('UPDATE products SET quantity = ? WHERE id = ?', (new_qty, pid))         date = datetime.now().strftime('%Y-%m-%d %H:%M:%S')         purchase_price = prod['purchase_price'] if prod else 0.0 
+        # Insert including purchase_price column (we ensured column exists) 
+        c.execute('INSERT INTO sales (product_id, product_code, name, sale_price, purchase_price, quantity, customer, sale_date, note) 
+VALUES (?,?,?,?,?,?,?,?,?)', 
+                  (pid, code, name, sp, purchase_price, qty, customer, date, note))         self.conn.commit()         return c.lastrowid 
+ 
+    def recent_sales(self, limit=50): 
+        c = self.conn.cursor() 
+        c.execute('SELECT * FROM sales ORDER BY sale_date DESC LIMIT ?', (limit,)) 
+        return c.fetchall() 
+ 
+    def sales_between(self, start_dt, end_dt): 
+        c = self.conn.cursor() 
+        # include purchase_price in select (if column exists it's present) 
+        c.execute('SELECT * FROM sales WHERE sale_date BETWEEN ? AND ? ORDER BY sale_date', (start_dt, end_dt)) 
+        return c.fetchall() 
+ 
+    def purchases_between(self, start_dt, end_dt): 
+c = self.conn.cursor() 
+c.execute('SELECT * FROM purchases WHERE purchase_date BETWEEN ? AND ? ORDER BY purchase_date', (start_dt, end_dt)) 
+        return c.fetchall() 
+ 
+    def export_products_csv(self, path): 
+        rows = self.list_products()         with open(path, 'w', newline='', encoding='utf-8') as f: 
+            w = csv.writer(f) 
+            w.writerow(['id','product_code','name','purchase_price','sale_price','quantity','company','category','unit']) 
+            for r in rows: 
+                w.writerow([r['id'], r['product_code'], r['name'], r['purchase_price'], r['sale_price'], r['quantity'], r['company'], r['category'], r['unit']]) 
+ 
+    def close(self): 
+        self.conn.close() 
+ 
+# ---------------- UI Layer ---------------- class App(tk.Tk):     def __init__(self):         super().__init__()         self.title('General Store Management')         self.geometry('1100x700')         self.db = DB()         self.cart = []  # list of dicts {product_id, name, qty, price}         self.last_report = [] 
+ 
+        self._build_ui()         self.refresh_products() self.refresh_recent() 
+ 
+    def _build_ui(self): 
+        style = ttk.Style(self) 
+        try: 
+            style.theme_use('clam')         except:             pass 
+ 
+        # Top frame         top = ttk.Frame(self, padding=8)         top.pack(fill='x')         ttk.Label(top, text='General Store Management', font=('Segoe UI', 18, 'bold')).pack(side='left')         ttk.Button(top, text='Backup DB', command=self.backup_db).pack(side='right')         ttk.Button(top, text='Export Products CSV', command=self.export_products_csv).pack(side='right', padx=6) 
+ 
+        # Notebook         nb = ttk.Notebook(self)         nb.pack(fill='both', expand=True, padx=8, pady=8) 
+ 
+        # Tabs         self.tab_products = ttk.Frame(nb)         self.tab_purchase = ttk.Frame(nb)         self.tab_sales = ttk.Frame(nb)         self.tab_reports = ttk.Frame(nb) 
+ 
+        nb.add(self.tab_products, text='Products')         nb.add(self.tab_purchase, text='Purchase') nb.add(self.tab_sales, text='Sales / Billing') nb.add(self.tab_reports, text='Reports') 
+ 
+        self._build_products_tab()         self._build_purchase_tab()         self._build_sales_tab()         self._build_reports_tab() 
+ 
+    # ---------- Products Tab ----------     def _build_products_tab(self):         frame = self.tab_products         top = ttk.Frame(frame, padding=6) 
+        top.pack(fill='x')         ttk.Label(top, text='Search:').pack(side='left')         self.prod_search_var = tk.StringVar()         ttk.Entry(top, textvariable=self.prod_search_var, width=30).pack(side='left', padx=6)         ttk.Button(top, text='Search', command=self.refresh_products).pack(side='left')         ttk.Button(top, text='Clear', command=lambda:(self.prod_search_var.set(''), self.refresh_products())).pack(side='left', padx=6) 
+ 
+        cols = ('id','product_code','name','purchase_price','sale_price','quantity','company')         self.prod_tree = ttk.Treeview(frame, columns=cols, show='headings', height=18) 
+        for c in cols: 
+            self.prod_tree.heading(c, text=c.replace('_',' ').title()) 
+        # sensible widths (no horizontal scroll)         widths = [60, 120, 240, 110, 110, 90, 140]         for c, w in zip(cols, widths): 
+            self.prod_tree.column(c, width=w, anchor='center')         self.prod_tree.pack(fill='both', expand=True, padx=8, pady=8) self.prod_tree.bind('<Double-1>', self.on_edit_product) 
+ 
+    def refresh_products(self):         for r in self.prod_tree.get_children(): 
+            self.prod_tree.delete(r)         rows = self.db.list_products(self.prod_search_var.get().strip())         for row in rows: 
+            iid = self.prod_tree.insert('', 'end', values=(row['id'], row['product_code'] or '', row['name'], f"{row['purchase_price']:.2f}", f"{row['sale_price']:.2f}", row['quantity'], row['company'] or ''))             if row['quantity'] <= 5: 
+                self.prod_tree.item(iid, tags=('low',))         self.prod_tree.tag_configure('low', background='#ffe6e6') 
+ 
+    def on_edit_product(self, event):         sel = self.prod_tree.selection()         if not sel: return         vals = self.prod_tree.item(sel[0])['values']         pid = vals[0]         prod = self.db.find_product_by_code(vals[1]) or self.db.find_product_by_name(vals[2]) 
+        if not prod: 
+            messagebox.showerror('Error','Product not found') 
+            return 
+        EditProductWindow(self, prod, on_save=self.refresh_products) 
+ 
+    # ---------- Purchase Tab ----------     def _build_purchase_tab(self):         frame = self.tab_purchase         frm = ttk.Frame(frame, padding=10) frm.pack(fill='x') labels = ['Product Code','Name','Purchase Price','Sale Price','Quantity','Company','Category','Unit','Supplier','Note']         self.purchase_vars = {l: tk.StringVar() for l in labels} 
+        r = 0         for i,l in enumerate(labels): 
+            ttk.Label(frm, text=l).grid(row=r, column=(i%4)*2, sticky='w', padx=4, pady=6)             ttk.Entry(frm, textvariable=self.purchase_vars[l]).grid(row=r, column=(i%4)*2+1, sticky='we', padx=4, pady=6) 
+            if i%4==3: 
+                r+=1 
+        ttk.Button(frm, text='Add Purchase', command=self.add_purchase).grid(row=r, column=0, pady=8)         ttk.Button(frm, text='Clear', command=lambda:[v.set('') for v in self.purchase_vars.values()]).grid(row=r, column=1) 
+ 
+        # recent purchases         cols = ('id','purchase_date','product_code','name','purchase_price','sale_price','quantity','supplier')         self.pur_tree = ttk.Treeview(frame, columns=cols, show='headings', height=8) 
+        for c in cols: 
+            self.pur_tree.heading(c, text=c.replace('_',' ').title())         widths = [60, 150, 120, 240, 100, 100, 90, 150]         for c,w in zip(cols,widths): 
+            self.pur_tree.column(c, width=w, anchor='center')         self.pur_tree.pack(fill='both', expand=True, padx=8, pady=8) 
+ 
+    def add_purchase(self): 
+        try: 
+            code = self.purchase_vars['Product Code'].get().strip() or None             name = self.purchase_vars['Name'].get().strip()             if not name: 
+                messagebox.showwarning('Validation','Product name required') 
+                return 
+            pp = float(self.purchase_vars['Purchase Price'].get() or 0)             sp = float(self.purchase_vars['Sale Price'].get() or 0)             qty = int(self.purchase_vars['Quantity'].get() or 0)             company = self.purchase_vars['Company'].get().strip() or None             category = self.purchase_vars['Category'].get().strip() or None             unit = self.purchase_vars['Unit'].get().strip() or None             supplier = self.purchase_vars['Supplier'].get().strip() or None             note = self.purchase_vars['Note'].get().strip() or None 
+ 
+            pid = self.db.upsert_product_from_purchase(code, name, pp, sp, qty, company, category, unit)             self.db.insert_purchase(pid, code, name, pp, sp, qty, company, supplier, note)             messagebox.showinfo('Success','Purchase recorded and product updated') 
+            [v.set('') for v in self.purchase_vars.values()]             self.refresh_products()             self.refresh_recent()         except Exception as e: 
+            messagebox.showerror('Error', str(e)) 
+ 
+    # ---------- Sales / Billing Tab ----------     def _build_sales_tab(self):         frame = self.tab_sales         top = ttk.Frame(frame, padding=8) 
+        top.pack(fill='x') 
+ 
+        ttk.Label(top, text='Add to Cart (by Code or Name)').pack(side='left')         self.add_code_var = tk.StringVar()         self.add_name_var = tk.StringVar() 
+self.add_qty_var = tk.StringVar(value='1') ttk.Entry(top, textvariable=self.add_code_var, width=15).pack(side='left', padx=4)         ttk.Entry(top, textvariable=self.add_name_var, width=30).pack(side='left', padx=4)         ttk.Entry(top, textvariable=self.add_qty_var, width=6).pack(side='left', padx=4)         ttk.Button(top, text='Add Item', command=self.add_item_to_cart).pack(side='left', padx=6)         ttk.Button(top, text='Clear Cart', command=self.clear_cart).pack(side='left', padx=6) 
+ 
+        # cart table (no horizontal scroll; fixed reasonable column widths)         cols = ('product_id','product_code','name','qty','price','total')         self.cart_tree = ttk.Treeview(frame, columns=cols, show='headings', height=10) 
+        for c in cols: 
+            self.cart_tree.heading(c, text=c.title())         cart_widths = [60, 120, 300, 80, 100, 120]         for c,w in zip(cols, cart_widths): 
+            self.cart_tree.column(c, width=w, anchor='center')         self.cart_tree.pack(fill='both', expand=True, padx=8, pady=8) 
+ 
+        # sale actions         bottom = ttk.Frame(frame, padding=8)         bottom.pack(fill='x')         ttk.Label(bottom, text='Customer:').pack(side='left')         self.customer_var = tk.StringVar()         ttk.Entry(bottom, textvariable=self.customer_var, width=25).pack(side='left', padx=6)         ttk.Label(bottom, text='Note:').pack(side='left', padx=(10,0))         self.note_var = tk.StringVar()         ttk.Entry(bottom, textvariable=self.note_var, width=30).pack(side='left', padx=6) 
+ 
+        ttk.Button(bottom, text='Finalize Sale (Record & Save Bill)', command=self.finalize_sale).pack(side='right') ttk.Button(bottom, text='Export Bill (TXT)', command=self.export_bill_txt).pack(side='right', padx=6)         ttk.Button(bottom, text='Export Bill (PDF)', command=self.export_bill_pdf).pack(side='right', padx=6) 
+ 
+        # total         self.total_var = tk.StringVar(value='0.00')         ttk.Label(bottom, text='Grand Total:').pack(side='left', padx=20)         ttk.Label(bottom, textvariable=self.total_var, font=('Segoe UI',12,'bold')).pack(side='left') 
+ 
+    # ---------- Cart Functions ----------     def add_item_to_cart(self): 
+        code = self.add_code_var.get().strip()         name = self.add_name_var.get().strip() 
+        try: 
+            qty = int(self.add_qty_var.get() or 1) 
+            if qty <= 0: 
+                raise ValueError         except Exception: 
+            messagebox.showwarning("Validation", "Quantity must be a positive integer") 
+            return 
+ 
+        if not code and not name: 
+            messagebox.showwarning("Missing", "Enter product code or name") 
+            return 
+ 
+        # Find product (prefer code)         prod = None         if code: 
+            prod = self.db.find_product_by_code(code) 
+if not prod and name: 
+# loose search: take first match             rows = self.db.list_products(name)             prod = rows[0] if rows else None 
+ 
+        if not prod: 
+            messagebox.showerror("Not Found", "Product not found in database") 
+            return 
+ 
+        # stock check         if prod['quantity'] < qty: 
+            messagebox.showwarning("Stock Low", f"Only {prod['quantity']} pieces available") 
+            return 
+ 
+        # Add to cart         item_total = qty * (prod['sale_price'] or 0.0)         self.cart.append({ 
+            'product_id': prod['id'], 
+            'product_code': prod['product_code'] or '', 
+            'name': prod['name'], 
+            'qty': qty, 
+            'price': float(prod['sale_price'] or 0.0), 
+            'total': float(item_total) 
+        }) 
+ 
+        self.refresh_cart() 
+ 
+        self.add_code_var.set('') 
+self.add_name_var.set('')         self.add_qty_var.set('1') 
+ 
+    def refresh_cart(self):         for r in self.cart_tree.get_children(): 
+            self.cart_tree.delete(r) 
+ 
+        total_sum = 0         for item in self.cart:             self.cart_tree.insert('', 'end',                                 values=(                                     item['product_id'],                                     item['product_code'],                                     item['name'],                                     item['qty'],                                     f"{item['price']:.2f}",                                     f"{item['total']:.2f}" 
+                                )) 
+            total_sum += item['total'] 
+ 
+        self.total_var.set(f"{total_sum:.2f}") 
+ 
+    def clear_cart(self):         self.cart = []         self.refresh_cart() 
+ 
+    def remove_cart_item(self):         sel = self.cart_tree.selection() if not sel: 
+return         idx = self.cart_tree.index(sel[0])         del self.cart[idx]         self.refresh_cart() 
+ 
+    # ---------- Finalize Sale ----------     def finalize_sale(self): 
+        if not self.cart: 
+            messagebox.showwarning("Empty", "No items in cart") 
+            return 
+ 
+        customer = self.customer_var.get().strip() or "Walk-in"         note = self.note_var.get().strip() or '' 
+         try:             for item in self.cart:                 self.db.insert_sale(                     item["product_id"],                     item.get("product_code", ""),                     item["name"],                     item["price"],                     item["qty"],                     customer,                     note 
+                ) 
+ 
+            # generate receipt text and ask to save (and show file dialog)             receipt = self.generate_bill_text()             self._ask_save_receipt(receipt) 
+ 
+            self.clear_cart()             self.refresh_products()             self.refresh_recent()             messagebox.showinfo("Success", "Sale recorded and stock updated") 
+ 
+        except Exception as e: 
+            messagebox.showerror("Error", str(e)) 
+ 
+    # ---------- Print / Export Bill ----------     def generate_bill_text(self): 
+        lines = [] 
+        lines.append("GENERAL STORE BILL") 
+        lines.append("------------------------------------")         lines.append(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")         cust = self.customer_var.get().strip() 
+        if cust: 
+            lines.append(f"Customer: {cust}")         note = self.note_var.get().strip() 
+        if note: 
+            lines.append(f"Note: {note}")         lines.append("") 
+ 
+        total = 0         lines.append(f"{'Item':30} {'Qty':>3} {'Price':>8} {'Total':>10}")         lines.append("-"*70) 
+for item in self.cart: 
+lines.append(f"{item['name'][:30]:30} {item['qty']:>3} {item['price']:>8.2f} {item['total']:>10.2f}")             total += item["total"] 
+ 
+        lines.append("-"*70)         lines.append(f"GRAND TOTAL: {total:.2f}")         lines.append("Thank you for your purchase!")         return "\n".join(lines) 
+ 
+    def _ask_save_receipt(self, txt): 
+        path = filedialog.asksaveasfilename(title='Save receipt as', defaultextension='.txt', filetypes=[('Text','*.txt')])         if not path:             return         with open(path,'w', encoding='utf-8') as f: 
+            f.write(txt) 
+        messagebox.showinfo('Saved', f'Receipt saved to {path}') 
+ 
+    def export_bill_txt(self): 
+        if not self.cart: 
+            messagebox.showwarning('Empty','Cart is empty') 
+            return         txt = self.generate_bill_text()         self._ask_save_receipt(txt) 
+ 
+    def export_bill_pdf(self):         if not self.cart: 
+            messagebox.showwarning('Empty','Cart is empty') 
+            return 
+         try: 
+            from reportlab.lib.pagesizes import A4             from reportlab.pdfgen import canvas             from reportlab.lib.units import mm         except Exception: 
+            messagebox.showerror("Missing library", "ReportLab is required for PDF export.\nInstall with:\n\npip install reportlab") 
+            return 
+ 
+        path = filedialog.asksaveasfilename(title='Save invoice as', defaultextension='.pdf', filetypes=[('PDF','*.pdf')])         if not path:             return 
+         try: 
+            c = canvas.Canvas(path, pagesize=A4)             width, height = A4             margin = 20 * mm             y = height - margin 
+ 
+            # Header 
+            c.setFont("Helvetica-Bold", 14) 
+            c.drawString(margin, y, "GENERAL STORE") 
+            c.setFont("Helvetica", 10)             y -= 12 
+            c.drawString(margin, y, f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")             cust = self.customer_var.get().strip() 
+            if cust:                 y -= 12 
+                c.drawString(margin, y, f"Customer: {cust}")             note = self.note_var.get().strip() 
+            if note:                 y -= 12 
+                c.drawString(margin, y, f"Note: {note}") 
+ 
+            # Table header             y -= 25 
+            c.setFont("Helvetica-Bold", 10) 
+            c.drawString(margin, y, "Item") 
+            c.drawString(margin + 300, y, "Qty") 
+            c.drawString(margin + 350, y, "Price") 
+            c.drawString(margin + 420, y, "Total") 
+            c.setFont("Helvetica", 10)             y -= 10 
+            c.line(margin, y, width - margin, y) 
+            y -= 15 
+ 
+            # Items             total = 0             for item in self.cart:                 if y < margin + 50: 
+                    c.showPage()                     y = height - margin 
+                c.drawString(margin, y, item['name'][:40]) 
+                c.drawRightString(margin + 330, y, str(item['qty'])) 
+                c.drawRightString(margin + 400, y, f"{item['price']:.2f}") 
+                c.drawRightString(width - margin, y, f"{item['total']:.2f}")                 y -= 15                 total += item['total'] 
+ 
+            # Footer totals             y -= 10 
+            c.line(margin, y, width - margin, y)             y -= 20 
+            c.setFont("Helvetica-Bold", 11) 
+            c.drawRightString(width - margin, y, f"GRAND TOTAL: {total:.2f}") 
+ 
+            c.save() 
+            messagebox.showinfo("Saved", f"PDF invoice saved to {path}")         except Exception as e: 
+            messagebox.showerror("Error", f"Failed to create PDF:\n{e}") 
+ 
+    # ---------- Reports Tab ----------     def _build_reports_tab(self):         frame = self.tab_reports         top = ttk.Frame(frame, padding=8) 
+        top.pack(fill='x')         ttk.Button(top, text='Sales Today', command=lambda: self.generate_report('today')).pack(side='left', padx=6)         ttk.Button(top, text='Sales This Week', command=lambda: self.generate_report('week')).pack(side='left', padx=6)         ttk.Button(top, text='Sales This Month', command=lambda: self.generate_report('month')).pack(side='left', padx=6)         ttk.Button(top, text='Custom Range', command=self.custom_range_popup).pack(side='left', padx=6) 
+ 
+        # Profit report buttons         ttk.Button(top, text='Profit Today', command=lambda: self.generate_profit_report('today')).pack(side='left', padx=6) ttk.Button(top, text='Profit This Week', command=lambda: self.generate_profit_report('week')).pack(side='left', padx=6)         ttk.Button(top, text='Profit This Month', command=lambda: self.generate_profit_report('month')).pack(side='left', padx=6)         ttk.Button(top, text='Profit Custom Range', command=self.custom_profit_range_popup).pack(side='left', padx=6) 
+ 
+        ttk.Button(top, text='Export Report CSV', command=self.export_last_report_csv).pack(side='right', padx=6) 
+ 
+        cols = ('type','id','date','product_code','name','price','quantity','counterparty')         self.report_tree = ttk.Treeview(frame, columns=cols, show='headings', height=18) 
+        for c in cols: 
+            self.report_tree.heading(c, text=c.title())             self.report_tree.column(c, width=120, anchor='center')         self.report_tree.pack(fill='both', expand=True, padx=8, pady=8)         self.last_report = [] 
+ 
+    def generate_report(self, period): 
+        now = datetime.now()         if period == 'today': 
+            start = datetime(now.year, now.month, now.day)             end = start + timedelta(days=1)         elif period == 'week': 
+            start = now - timedelta(days=now.weekday())             start = datetime(start.year, start.month, start.day)             end = start + timedelta(days=7)         elif period == 'month': 
+            start = datetime(now.year, now.month, 1)             if now.month == 12: 
+                end = datetime(now.year+1, 1, 1) 
+            else: 
+                end = datetime(now.year, now.month+1, 1) 
+        else: 
+            return 
+        s = start.strftime('%Y-%m-%d %H:%M:%S')         e = end.strftime('%Y-%m-%d %H:%M:%S')         sales = self.db.sales_between(s, e)         rows = [('Sale', r['id'], r['sale_date'], r['product_code'], r['name'], r['sale_price'], r['quantity'], r['customer']) for r in sales]         self._display_report_rows(rows) 
+ 
+    # ---------- Profit Report ----------     def _show_profit_modal(self, rows, totals): 
+        # rows: list of dicts with keys id,date,product_code,name,qty,sale_price,purchase_price,revenue,cost,profit         win = tk.Toplevel(self)         win.title("Profit Report")         win.geometry("1000x600") 
+ 
+        top = ttk.Frame(win, padding=8)         top.pack(fill='x') 
+        ttk.Button(top, text='Export CSV', command=lambda: self._export_profit_csv(rows)).pack(side='right', padx=6)         ttk.Button(top, text='Export PDF', command=lambda: self._export_profit_pdf(rows, totals)).pack(side='right', padx=6) 
+ 
+        cols = ('id','date','product_code','name','qty','sale_price','purchase_price','revenue','cost','profit')         tree = ttk.Treeview(win, columns=cols, show='headings', height=25) 
+        for c in cols: 
+            tree.heading(c, text=c.replace('_',' ').title())         widths = [60, 140, 110, 260, 60, 90, 110, 100, 100, 100]         for c,w in zip(cols,widths): 
+            tree.column(c, width=w, anchor='center') tree.pack(fill='both', expand=True, padx=8, pady=8) 
+ 
+        for r in rows: 
+            tree.insert('', 'end', values=(r['id'], r['date'], r['product_code'], r['name'][:40], r['qty'], f"{r['sale_price']:.2f}", f"{r['purchase_price']:.2f}", f"{r['revenue']:.2f}", f"{r['cost']:.2f}", f"{r['profit']:.2f}")) 
+ 
+        # totals summary         summary = ttk.Frame(win, padding=8)         summary.pack(fill='x')         ttk.Label(summary, text=f"TOTAL REVENUE: {totals['revenue']:.2f}").pack(side='left', padx=12)         ttk.Label(summary, text=f"TOTAL COST: {totals['cost']:.2f}").pack(side='left', padx=12)         ttk.Label(summary, text=f"TOTAL PROFIT: {totals['profit']:.2f}", font=('Segoe UI',10,'bold')).pack(side='left', padx=12) 
+ 
+    def compute_profit_rows(self, sales_rows): 
+        rows = []         total_revenue = total_cost = total_profit = 0.0         for r in sales_rows: 
+            sale_price = float(r['sale_price'] or 0.0)             qty = int(r['quantity'] or 0)             purchase_price = float(r['purchase_price'] or 0.0)             revenue = sale_price * qty             cost = purchase_price * qty             profit = revenue - cost             total_revenue += revenue             total_cost += cost             total_profit += profit             rows.append({ 
+                'id': r['id'], 
+                'date': r['sale_date'], 
+                'product_code': r['product_code'], 
+                'name': r['name'], 
+                'qty': qty, 
+                'sale_price': sale_price, 
+                'purchase_price': purchase_price, 
+                'revenue': revenue, 
+                'cost': cost, 
+                'profit': profit 
+            }) 
+        totals = {'revenue': total_revenue, 'cost': total_cost, 'profit': total_profit}         return rows, totals 
+ 
+    def generate_profit_report(self, period): 
+        now = datetime.now()         if period == 'today': 
+            start = datetime(now.year, now.month, now.day)             end = start + timedelta(days=1)         elif period == 'week': 
+            start = now - timedelta(days=now.weekday())             start = datetime(start.year, start.month, start.day)             end = start + timedelta(days=7)         elif period == 'month': 
+            start = datetime(now.year, now.month, 1)             if now.month == 12: 
+                end = datetime(now.year+1, 1, 1) 
+            else: 
+                end = datetime(now.year, now.month+1, 1) else: 
+            return 
+        s = start.strftime('%Y-%m-%d %H:%M:%S')         e = end.strftime('%Y-%m-%d %H:%M:%S')         sales = self.db.sales_between(s, e)         rows, totals = self.compute_profit_rows(sales)         self._show_profit_modal(rows, totals) 
+ 
+    def custom_profit_range_popup(self):         popup = tk.Toplevel(self)         popup.title('Profit: Custom Range')         ttk.Label(popup, text='Start (YYYY-MM-DD HH:MM:SS)').grid(row=0, column=0, padx=6, pady=6)         s_var = tk.StringVar(value=(datetime.now()-timedelta(days=7)).strftime('%Y-%m-%d 00:00:00'))         e_var = tk.StringVar(value=datetime.now().strftime('%Y-%m-%d %H:%M:%S'))         ttk.Entry(popup, textvariable=s_var, width=25).grid(row=0, column=1)         ttk.Label(popup, text='End (YYYY-MM-DD HH:MM:SS)').grid(row=1, column=0, padx=6, pady=6)         ttk.Entry(popup, textvariable=e_var, width=25).grid(row=1, column=1) 
+ 
+        def go(): 
+            s = s_var.get().strip()             e = e_var.get().strip() 
+            try: 
+                datetime.strptime(s, '%Y-%m-%d %H:%M:%S')                 datetime.strptime(e, '%Y-%m-%d %H:%M:%S')             except Exception: 
+                messagebox.showerror('Invalid','Date format invalid: use YYYY-MM-DD HH:MM:SS') 
+                return 
+            sales = self.db.sales_between(s,e)             rows, totals = self.compute_profit_rows(sales)             self._show_profit_modal(rows, totals)             popup.destroy() 
+ 
+        ttk.Button(popup, text='Generate', command=go).grid(row=2, column=0, columnspan=2, pady=8) 
+ 
+    def _export_profit_csv(self, rows): 
+        if not rows: 
+            messagebox.showwarning('No data','No profit rows to export') 
+            return 
+        path = filedialog.asksaveasfilename(defaultextension='.csv', filetypes=[('CSV','*.csv')])         if not path:             return         with open(path,'w', newline='', encoding='utf-8') as f: 
+            w = csv.writer(f) 
+            w.writerow(['id','date','product_code','name','qty','sale_price','purchase_price','revenue','cost','profit'])             for r in rows: 
+                w.writerow([r['id'], r['date'], r['product_code'], r['name'], r['qty'], f"{r['sale_price']:.2f}", f"{r['purchase_price']:.2f}", f"{r['revenue']:.2f}", f"{r['cost']:.2f}", f"{r['profit']:.2f}"])         messagebox.showinfo('Exported', f'Profit report exported to {path}') 
+ 
+    def _export_profit_pdf(self, rows, totals):         if not rows: 
+            messagebox.showwarning('No data','No profit rows to export') 
+            return         try: 
+            from reportlab.lib.pagesizes import A4             from reportlab.pdfgen import canvas             from reportlab.lib.units import mm         except Exception: 
+            messagebox.showerror("Missing library", "ReportLab is required for PDF export.\nInstall with:\n\npip install reportlab") 
+            return 
+        path = filedialog.asksaveasfilename(defaultextension='.pdf', filetypes=[('PDF','*.pdf')])         if not path:             return         try: 
+            c = canvas.Canvas(path, pagesize=A4)             width, height = A4             margin = 15 * mm             y = height - margin 
+            c.setFont("Helvetica-Bold", 14) 
+            c.drawString(margin, y, "PROFIT REPORT") 
+            y -= 16 
+            c.setFont("Helvetica", 9) 
+            c.drawString(margin, y, f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}") 
+            y -= 18 
+            c.setFont("Helvetica-Bold", 9) 
+            c.drawString(margin, y, "ID") 
+            c.drawString(margin+40, y, "Date") 
+            c.drawString(margin+160, y, "Code") 
+            c.drawString(margin+230, y, "Name") 
+            c.drawString(margin+420, y, "Qty") 
+            c.drawString(margin+460, y, "Sale") 
+            c.drawString(margin+520, y, "Buy") 
+            c.drawString(margin+580, y, "Profit") 
+            y -= 12 
+            c.line(margin, y, width-margin, y) 
+            y -= 12 
+            c.setFont("Helvetica", 8)             for r in rows:                 if y < margin + 40: 
+                    c.showPage()                     y = height - margin 
+                c.drawString(margin, y, str(r['id'])) 
+                c.drawString(margin+40, y, r['date'][:16]) 
+                c.drawString(margin+160, y, str(r['product_code'])) 
+                c.drawString(margin+230, y, str(r['name'])[:28]) 
+                c.drawRightString(margin+455, y, str(r['qty'])) 
+                c.drawRightString(margin+500, y, f"{r['sale_price']:.2f}") 
+                c.drawRightString(margin+560, y, f"{r['purchase_price']:.2f}") 
+                c.drawRightString(width-margin, y, f"{r['profit']:.2f}") 
+                y -= 12             y -= 10 
+            c.setFont("Helvetica-Bold", 10) 
+            c.drawRightString(width-margin, y, f"TOTAL PROFIT: {totals['profit']:.2f}")             c.save() 
+            messagebox.showinfo('Saved', f'Profit report PDF saved to {path}')         except Exception as e: 
+            messagebox.showerror('Error', f'Could not generate PDF: {e}') 
+ 
+    # ---------- Reports helpers ----------     def _build_reports_tab_old(self):         # kept if needed later         pass 
+ 
+    def _display_report_rows(self, rows):         for r in self.report_tree.get_children(): 
+            self.report_tree.delete(r)         for row in rows: 
+            self.report_tree.insert('', 'end', values=row)         self.last_report = rows 
+ 
+    def export_last_report_csv(self): 
+        if not self.last_report: 
+            messagebox.showwarning('No data','Generate report first') 
+            return 
+        path = filedialog.asksaveasfilename(defaultextension='.csv', filetypes=[('CSV','*.csv')])         if not path: return         with open(path,'w', newline='', encoding='utf-8') as f: 
+            w = csv.writer(f) 
+            w.writerow(['type','id','date','product_code','name','price','quantity','counterparty'])             for r in self.last_report: 
+                w.writerow(r)         messagebox.showinfo('Exported', f'Report exported to {path}') 
+ 
+    # ---------- Helpers ----------     def refresh_recent(self):         # populate purchase tree         if hasattr(self, 'pur_tree'):             for i in self.pur_tree.get_children(): 
+                self.pur_tree.delete(i)             for row in self.db.recent_purchases():                 self.pur_tree.insert('', 'end', values=(row['id'], row['purchase_date'], row['product_code'], row['name'], f"{row['purchase_price']:.2f}", f"{row['sale_price']:.2f}", row['quantity'], row['supplier'])) 
+ 
+    def custom_range_popup(self): 
+        win = tk.Toplevel(self)         win.title("Custom Date Range")         win.geometry("350x200") 
+ 
+        ttk.Label(win, text="Start Date (YYYY-MM-DD):").pack(pady=5)         start_var = tk.StringVar()         ttk.Entry(win, textvariable=start_var).pack() 
+ 
+        ttk.Label(win, text="End Date (YYYY-MM-DD):").pack(pady=5)         end_var = tk.StringVar()         ttk.Entry(win, textvariable=end_var).pack() 
+ 
+        def run_custom_report(): 
+            start = start_var.get().strip()             end = end_var.get().strip() 
+ 
+            if not start or not end: 
+                messagebox.showwarning("Missing", "Enter both start and end dates") 
+                return 
+             try: 
+                # validate dates                 datetime.strptime(start, "%Y-%m-%d")                 datetime.strptime(end, "%Y-%m-%d")                 # Refresh sales table                 for r in self.report_sales_tree.get_children(): 
+                    self.report_sales_tree.delete(r) 
+ 
+                rows = self.db.sales_between(start, end)                 for row in rows:                     self.report_sales_tree.insert( 
+                        "", "end", 
+                        values=(row["sale_date"], row["product_code"], row["name"], row["sale_price"], row["quantity"], row["customer"]) 
+                    ) 
+            except Exception as e: 
+                messagebox.showerror("Error", str(e)) 
+ 
+        ttk.Button(win, text="Show Report", command=run_custom_report).pack(pady=10) 
+ 
+    def backup_db(self):         path = filedialog.asksaveasfilename(defaultextension='.db', filetypes=[('SQLite','*.db')])         if not path: return         self.db.conn.commit()         self.db.conn.close()         import shutil         shutil.copy(DB_FILE, path) 
+        # reopen         self.db = DB()         messagebox.showinfo('Backup','Database backed up') 
+ 
+    def export_products_csv(self): 
+        path = filedialog.asksaveasfilename(defaultextension='.csv', filetypes=[('CSV','*.csv')])         if not path: return         self.db.export_products_csv(path)         messagebox.showinfo('Export','Products exported') 
+ 
+# ---------- Edit Product Window ---------- class EditProductWindow(tk.Toplevel):     def __init__(self, parent, product_row, on_save=None): 
+        super().__init__(parent)         self.title('Edit Product')         self.product = product_row         self.on_save = on_save         self._build() 
+ 
+    def _build(self):         p = self.product         labels = ['product_code','name','purchase_price','sale_price','quantity','company','category','unit'] 
+        self.vars = {}         for i,lab in enumerate(labels): 
+            ttk.Label(self, text=lab.replace('_',' ').title()).grid(row=i, column=0, sticky='w', padx=8, pady=6)             v = tk.StringVar(value=str(p[lab]) if p[lab] is not None else '')             self.vars[lab] = v             ttk.Entry(self, textvariable=v).grid(row=i, column=1, sticky='we', padx=8, pady=6)         ttk.Button(self, text='Save', command=self.save).grid(row=len(labels), column=0, pady=8)         ttk.Button(self, text='Cancel', command=self.destroy).grid(row=len(labels), column=1) 
+ 
+    def save(self): 
+        try: 
+            vals = {k: self.vars[k].get().strip() for k in self.vars}             pp = float(vals['purchase_price'] or 0)             sp = float(vals['sale_price'] or 0)             qty = int(vals['quantity'] or 0) 
+            # update             parent_db = self.master.db 
+            parent_db.update_product(self.product['id'], vals['product_code'] or None, vals['name'], pp, sp, qty, vals['company'] or None, vals['category'] or None, vals['unit'] or None)             messagebox.showinfo('Saved','Product updated')             if self.on_save: self.on_save()             self.destroy()         except Exception as e: 
+            messagebox.showerror('Error', str(e)) 
+ 
+# ---------- Run App ---------- if __name__ == '__main__': 
+    app = App()     app.mainloop() 
